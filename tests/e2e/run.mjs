@@ -75,6 +75,7 @@ function newHub(opts = {}) {
       if (url.pathname === "/__send") {
         if (s.failSends) { s.failSends--; return reply(503, { error: "hub busy" }); }
         s.sends.push(body);
+        if (s.holdFirstSend && s.sends.length === 1) return;   // accepted, but its receipt did not reach the tab
         return reply(200, { ok: true });
       }
       reply(404, { error: "not found" });
@@ -146,7 +147,9 @@ async function launch() {
   const dir = fs.mkdtempSync(path.join(os.tmpdir(), "vf-chrome-"));   // a fresh profile: the cache of an old main.js does not interfere
   const mode = process.env.VF_HEADED ? ["--window-position=60,40", "--window-size=1296,800"] : ["--headless=new"];   // VF_HEADED: a real window with the GPU
   const proc = spawn(chrome, [...mode, "--remote-debugging-port=0", `--user-data-dir=${dir}`, "--no-first-run",
-    "--no-default-browser-check", "--autoplay-policy=no-user-gesture-required", "--disable-extensions", ...(process.env.VF_FLAGS ? process.env.VF_FLAGS.split(" ") : []), "about:blank"],
+    "--no-default-browser-check", "--autoplay-policy=no-user-gesture-required", "--disable-extensions",
+    // a throwaway profile must not touch the real Keychain: on macOS Chrome asks to create/unlock it (a system dialog)
+    "--use-mock-keychain", "--password-store=basic", "--disable-features=MacAppCodeSignClone", ...(process.env.VF_FLAGS ? process.env.VF_FLAGS.split(" ") : []), "about:blank"],
   { stdio: ["ignore", "ignore", "pipe"] });
   const ws = await new Promise((ok, bad) => {
     let err = "";
@@ -252,6 +255,30 @@ async function sharedCore() {
   } finally { b.close(); h.close(); }
 }
 
+// The core accepted the send before the page reloaded. The resumed recording must use the same client ID.
+async function reloadAfterAccept() {
+  const h = newHub({ holdFirstSend: true });
+  await h.listen();
+  const b = await launch();
+  try {
+    await load(b, h, "?core=release");
+    await record(b, 2);
+    await b.ev("window.__root.querySelector('.vf-btn').click()");
+    await until(() => h.sends.length === 1, "the first message accepted without a receipt");
+    await load(b, h, "?core=release");
+    await until(async () => {
+      // The real page redraws the plugin slot as the chat updates.
+      await b.ev("window.__slot.render(window.__root, { voice: true }, window.__ctx); 0");
+      return h.sends.length >= 2;
+    }, "the recording retried after the reload", 15000);
+    const [first, retry] = h.sends;
+    check(first.client_id && retry.client_id === first.client_id, "the retry kept the original client ID");
+    check(first.session === retry.session, "the retry kept the original destination");
+    check(videos(h).length === 1, "the video was uploaded once");
+    await until(async () => !(await held(b)), "the page is released after delivery", 10000);
+  } finally { b.close(); h.close(); }
+}
+
 // 1e. the shared hub's dock: the camera stands in the field's bottom row before the mic, not in a card of its own above the
 // field (Clean draws session.composer's host as a card): the slot root stays empty and the host is not shown; the core's
 // redraw of the row drops the button and it comes back; a new snapshot draws no second one
@@ -286,8 +313,8 @@ async function fieldRow() {
   } finally { b.close(); h.close(); }
 }
 
-// 1c. the recording limit: a minute before it the island warns, at the limit the recording stops and says so (the time is moved, not waited for)
-async function limit() {
+// 1c. no ceiling: past 10 minutes and past an hour the recording goes on with no warning (the time is moved, not waited for)
+async function noLimit() {
   const h = newHub();
   await h.listen();
   const b = await launch();
@@ -295,16 +322,11 @@ async function limit() {
     await load(b, h, "?bg=light");
     await view(b);
     await island(b);
-    await b.ev("globalThis.__videoFeedback().t0 -= 8 * 60e3");
-    await sleep(700);
-    check(await b.ev("!document.querySelector('.vfd-toast')"), "at 8:00 no warning yet");
-    await b.ev("globalThis.__videoFeedback().t0 -= 60e3");
-    await until(() => b.ev("!!document.querySelector('.vfd-toast')"), "the island warns a minute before the limit", 5000);
-    check(await b.ev("/in a minute.*10 min/.test(document.querySelector('.vfd-toast').textContent)"), "the warning names the limit");
-    check(await phase(b) === "rec", "the recording goes on after the warning");
-    await b.ev("globalThis.__videoFeedback().t0 -= 60e3");
-    await until(() => h.sends.length, "the limit stops the recording and it is sent", 30000);
-    check(await b.ev("/limit is 10 min, recorded 10:0/.test(document.querySelector('.vf-banner')?.textContent || '')"), "the page says the recording stopped at the limit and how much was recorded");
+    await b.ev("globalThis.__videoFeedback().t0 -= 61 * 60e3");
+    await sleep(1500);
+    check(await phase(b) === "rec", "an hour in, the recording goes on");
+    check(await b.ev("!document.querySelector('.vfd-toast')"), "no limit warning");
+    check(h.sends.length === 0, "nothing was sent by itself");
   } finally { b.close(); h.close(); }
 }
 
@@ -2029,7 +2051,7 @@ async function noPip() {
   } finally { b.close(); h.close(); }
 }
 
-const cases = { noPip, macNoPip, limit, pipUser, collapse, collapsePip, realPip, penInPip, nativeButton, trashBtn, normal, sharedCore, fieldRow, stopAnywhere, restartMidSend, reloadMidRecording, russian, slowVoice, voiceRetry, voiceSilence, drawTools, ink, inkPick, shots, stopWhileCropping, closePen, place, theme, cleanTheme, tagMg, noGallery, confine, fullscreen, away, narrowPip, diaPip, pipFixed, pipOnScreen, galleryClose, smooth };
+const cases = { noPip, macNoPip, noLimit, pipUser, collapse, collapsePip, realPip, penInPip, nativeButton, trashBtn, normal, sharedCore, reloadAfterAccept, fieldRow, stopAnywhere, restartMidSend, reloadMidRecording, russian, slowVoice, voiceRetry, voiceSilence, drawTools, ink, inkPick, shots, stopWhileCropping, closePen, place, theme, cleanTheme, tagMg, noGallery, confine, fullscreen, away, narrowPip, diaPip, pipFixed, pipOnScreen, galleryClose, smooth };
 let failed = 0;
 for (const [name, fn] of Object.entries(cases)) {
   if (only && only !== name) continue;
