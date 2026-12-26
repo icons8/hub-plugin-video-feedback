@@ -59,7 +59,7 @@ function newHub(opts = {}) {
         s.sums.push(sum);
         if (n <= (s.voiceSilent || 0)) { s.busy--; s.quiet = (s.quiet || 0) + 1; return reply(422, { error: "no speech" }); }
         // voiceDown: the recognizer refuses everything until a scenario takes it back
-        if (s.voiceDown) { s.busy--; return reply(502, { error: "speech recognition did not work", reason: "HTTP 503: the service is overloaded." }); }
+        if (s.voiceDown) return setTimeout(() => { s.busy--; reply(502, { error: "speech recognition did not work", reason: "HTTP 503: the service is overloaded." }); }, s.voiceDownDelay || 0);
         if (n <= (s.voiceFail || 0)) { s.busy--; s.failed = (s.failed || 0) + 1; return reply(502, { error: "the engine is restarting" }); }
         return setTimeout(() => { s.busy--; s.heard = (s.heard || 0) + 1; reply(200, { text: `phrase ${s.heard}` }); }, s.voiceDelay || 0);
       }
@@ -146,46 +146,72 @@ const shotOf = async (b, name, clip) => {
   await sleep(250);
   fs.writeFileSync(`${dir}/${String(++shotN).padStart(2, "0")}-${name}.png`, Buffer.from((await b.page("Page.captureScreenshot", clip ? { format: "png", clip: { ...clip, scale: 2 } } : { format: "png" })).data, "base64"));
 };
+// launch() and close(), one piece (from here to the end of launch): no Chrome of a run outlives it. With
+// --remote-debugging-pipe Chrome quits when the pipe (fd 3 and 4) closes, and it closes when node is gone, however it went,
+// SIGKILL included. The rest kills it at once and removes the profile this run made.
+const running = new Map();   // the Chrome process -> its throwaway profile
+function killChrome(proc) {
+  const dir = running.get(proc);
+  if (!dir) return;
+  running.delete(proc);
+  try { proc.kill("SIGKILL"); } catch { /* already gone */ }   // not SIGTERM: process.exit may follow at once, a loaded machine leaves the browser behind
+  try { fs.rmSync(dir, { recursive: true, force: true, maxRetries: 10, retryDelay: 100 }); } catch { /* throwaway anyway */ }
+}
+process.on("exit", () => { for (const proc of [...running.keys()]) killChrome(proc); });
+for (const s of ["SIGHUP", "SIGINT", "SIGTERM", "SIGALRM"]) process.on(s, () => process.exit(143));   // "exit" does not fire on a signal by itself
+
 async function launch() {
   const dir = fs.mkdtempSync(path.join(os.tmpdir(), "vf-chrome-"));   // a fresh profile: the cache of an old main.js does not interfere
   const mode = process.env.VF_HEADED ? ["--window-position=60,40", "--window-size=1296,800"] : ["--headless=new"];   // VF_HEADED: a real window with the GPU
-  const proc = spawn(chrome, [...mode, "--remote-debugging-port=0", `--user-data-dir=${dir}`, "--no-first-run",
+  const proc = spawn(chrome, [...mode, "--remote-debugging-port=0", "--remote-debugging-pipe", `--user-data-dir=${dir}`, "--no-first-run",
     "--no-default-browser-check", "--autoplay-policy=no-user-gesture-required", "--disable-extensions",
     // a throwaway profile must not touch the real Keychain: on macOS Chrome asks to create/unlock it (a system dialog)
     "--use-mock-keychain", "--password-store=basic", "--disable-features=MacAppCodeSignClone", ...(process.env.VF_FLAGS ? process.env.VF_FLAGS.split(" ") : []), "about:blank"],
-  { stdio: ["ignore", "ignore", "pipe"] });
-  const ws = await new Promise((ok, bad) => {
-    let err = "";
-    proc.stderr.on("data", (d) => { err += d; const m = /DevTools listening on (ws:\/\/\S+)/.exec(err); if (m) ok(m[1]); });
-    proc.on("exit", () => bad(new Error("Chrome exited: " + err.slice(-500))));
-    setTimeout(() => bad(new Error("Chrome did not start")), 20000);
-  });
-  const browser = new WebSocket(ws);
-  await new Promise((ok) => (browser.onopen = ok));
-  let id = 0;
-  const waiting = new Map();
-  // a reload after a trusted click would stop on the "leave the page?" dialog of a running recording: accept it
-  browser.onmessage = (m) => {
-    const j = JSON.parse(m.data);
-    waiting.get(j.id)?.(j);
-    if (j.method === "Page.javascriptDialogOpening") browser.send(JSON.stringify({ id: ++id, method: "Page.handleJavaScriptDialog", params: { accept: true }, sessionId: j.sessionId }));
+  { stdio: ["ignore", "ignore", "pipe", "pipe", "pipe"] });
+  running.set(proc, dir);
+  for (const pipe of [proc.stdio[3], proc.stdio[4]]) pipe?.on("error", () => { /* Chrome is gone */ });
+  const connect = async () => {
+    const ws = await new Promise((ok, bad) => {
+      let err = "";
+      proc.stderr.on("data", (d) => { err += d; const m = /DevTools listening on (ws:\/\/\S+)/.exec(err); if (m) ok(m[1]); });
+      proc.on("error", bad);
+      proc.on("exit", () => bad(new Error("Chrome exited: " + err.slice(-500))));
+    });
+    const browser = new WebSocket(ws);
+    await new Promise((ok, bad) => { browser.onopen = ok; browser.onerror = () => bad(new Error("no connection to Chrome")); });
+    let id = 0;
+    const waiting = new Map();
+    // a reload after a trusted click would stop on the "leave the page?" dialog of a running recording: accept it
+    browser.onmessage = (m) => {
+      const j = JSON.parse(m.data);
+      waiting.get(j.id)?.(j);
+      if (j.method === "Page.javascriptDialogOpening") browser.send(JSON.stringify({ id: ++id, method: "Page.handleJavaScriptDialog", params: { accept: true }, sessionId: j.sessionId }));
+    };
+    const send = (method, params = {}, sessionId) => new Promise((ok, bad) => {
+      const n = ++id;
+      waiting.set(n, (j) => (j.error ? bad(new Error(JSON.stringify(j.error))) : ok(j.result)));
+      browser.send(JSON.stringify({ id: n, method, params, sessionId }));
+    });
+    const { targetId } = await send("Target.createTarget", { url: "about:blank" });
+    const { sessionId } = await send("Target.attachToTarget", { targetId, flatten: true });
+    const page = (method, params) => send(method, params, sessionId);
+    await page("Page.enable");
+    await page("Runtime.enable");
+    const ev = async (expr) => {
+      const r = await page("Runtime.evaluate", { expression: expr, awaitPromise: true, returnByValue: true });
+      if (r.exceptionDetails) throw new Error("page: " + (r.exceptionDetails.exception?.description || r.exceptionDetails.text));
+      return r.result.value;
+    };
+    return { page, ev, send, close: () => { try { browser.close(); } catch { /* already closed */ } killChrome(proc); } };
   };
-  const send = (method, params = {}, sessionId) => new Promise((ok, bad) => {
-    const n = ++id;
-    waiting.set(n, (j) => (j.error ? bad(new Error(JSON.stringify(j.error))) : ok(j.result)));
-    browser.send(JSON.stringify({ id: n, method, params, sessionId }));
-  });
-  const { targetId } = await send("Target.createTarget", { url: "about:blank" });
-  const { sessionId } = await send("Target.attachToTarget", { targetId, flatten: true });
-  const page = (method, params) => send(method, params, sessionId);
-  await page("Page.enable");
-  await page("Runtime.enable");
-  const ev = async (expr) => {
-    const r = await page("Runtime.evaluate", { expression: expr, awaitPromise: true, returnByValue: true });
-    if (r.exceptionDetails) throw new Error("page: " + (r.exceptionDetails.exception?.description || r.exceptionDetails.text));
-    return r.result.value;
-  };
-  return { page, ev, send, close: () => { try { browser.close(); } catch { /* already closed */ } proc.kill(); } };
+  let timer;
+  const late = new Promise((_, bad) => { timer = setTimeout(() => bad(new Error("Chrome did not start")), Number(process.env.VF_START_MS || 60000)); });
+  try {
+    return await Promise.race([connect(), late]);   // any failure of the start, a silent one too, closes this Chrome
+  } catch (e) {
+    killChrome(proc);
+    throw e;
+  } finally { clearTimeout(timer); }
 }
 
 const held = (b) => b.ev("document.documentElement.hasAttribute('data-hub-hold')");
@@ -522,6 +548,86 @@ async function voiceDead() {
   } finally { b.close(); h.close(); }
 }
 
+// 5b7. the retry at its real pace: refused phrases are not counted as done, the seconds run down, the record button says why it
+// does not record, "Send now" ends the wait - a real double click, one message with the audio, and the next recording starts
+const BANNER = "document.querySelector('.vf-banner:not(.vf-note)')?.textContent || ''";
+const NOTE = "document.querySelector('.vf-note')?.textContent || ''";
+const click = async (b, q, count = 1) => {
+  const r = await boxOf(b, q), x = (r.x + r.r) / 2, y = (r.y + r.b) / 2;
+  await mouse(b, "mouseMoved", x, y);
+  for (let i = 1; i <= count; i++) for (const type of ["mousePressed", "mouseReleased"])
+    await b.page("Input.dispatchMouseEvent", { type, x, y, button: "left", buttons: type === "mousePressed" ? 1 : 0, clickCount: i });
+};
+async function voiceNow() {
+  const h = newHub({ voiceDown: true });
+  await h.listen();
+  const b = await launch();
+  try {
+    await load(b, h, "?pulse&theme=clean-dark");
+    await view(b);
+    await b.ev("window.__hub.lang = 'ru'; window.__marks = []; setInterval(() => window.__marks.push(document.title + ' | ' + (" + BANNER + ")), 100); 0");
+    await record(b, 10);
+    await stopRec(b);
+    await until(() => b.ev(BANNER).then((x) => /повторю через 10 с/.test(x)), "the ten second wait", 30000);
+    await sleep(300);
+    await b.ev("window.__sendNow = document.querySelector('.vf-banner-act'); 0");
+    await shotOf(b, "retry-send-now");
+    const all = await boxOf(b, ".vf-banner");
+    await shotOf(b, "retry-send-now-close", { x: all.x - 24, y: all.y - 24, width: all.r - all.x + 40, height: all.b - all.y + 40 });
+    await sleep(3000);
+    const n = Number(/через (\d+) с/.exec(await b.ev(BANNER))?.[1]);
+    check(n >= 4 && n <= 7, `the seconds run down (${n} after about 3.5 s of 10)`);
+    check(await b.ev("window.__sendNow?.isConnected === true"), "the button stays the same node while the seconds change: a slow press is not lost");
+    await click(b, ".vf-btn");
+    check(/Прошлая запись ещё отправляется/.test(await b.ev(NOTE)), "a press on the busy record button says why");
+    check(await phase(b) === "work" && /повторю через/.test(await b.ev(BANNER)), "and changes nothing else");
+    await shotOf(b, "busy-note");
+    const calls = h.voice, t0 = Date.now();
+    await click(b, ".vf-banner-act", 2);
+    await until(() => h.sends.length, "the message in the chat", 8000);
+    check(Date.now() - t0 < 5000 && h.voice === calls, `sent at once, nothing more is asked (${Date.now() - t0} ms)`);
+    const text = h.sends[0].text, audio = h.uploads.filter((u) => /^voice-/.test(u.name));
+    check(audio.length === 1 && text.includes(`hub voice transcribe "${audio[0].path}"`) && /HTTP 503/.test(text) && !/неразборчиво/.test(text), "the message is the one after used-up retries: the reason, the audio, the command");
+    await until(async () => (await phase(b)) === null, "the record button is free", 5000);
+    check(!(await b.ev(NOTE)), "the note is gone with the sending");
+    const marks = await b.ev("window.__marks");
+    const wrong = marks.filter((x) => /◌ [1-9]\d*\/|Расшифровка [1-9]/.test(x));
+    check(marks.some((x) => /◌ 0\/\d+ · расшифровка/.test(x)) && !wrong.length, `no refused phrase was counted as done (${wrong[0] || "0/N all the way"})`);
+    await record(b, 1);
+    check(true, "the next recording starts");
+    await b.ev("document.querySelector('.vf-trash').click()");
+    await sleep(1500);
+    check(h.sends.length === 1, "one message");
+  } finally { b.close(); h.close(); }
+}
+
+// 5b8. the refusals are slow: "Send now" is there during a call too, does not wait for its answer, and the late answer does not
+// bring the sent recording back into the browser (a reload would send it again)
+async function voiceNowSlow() {
+  const h = newHub({ voiceDown: true, voiceDownDelay: 4000 });
+  await h.listen();
+  const b = await launch();
+  try {
+    await load(b, h, "?pulse");
+    await b.ev("window.__marks = []; setInterval(() => window.__marks.push(document.title + ' | ' + (" + BANNER + ")), 100); 0");
+    await record(b, 5);
+    await stopRec(b);
+    await until(() => b.ev("/Transcribing 0\\/\\d/.test(" + BANNER + ") && !!document.querySelector('.vf-banner-act')"), "a call of the retry is running, the button is there", 40000);
+    const wrong = (await b.ev("window.__marks")).filter((x) => /◌ [1-9]\d*\/|Transcribing [1-9]/.test(x));
+    check(!wrong.length, `a slow refusal is not counted as done either (${wrong[0] || "0/N all the way"})`);
+    const t0 = Date.now();
+    await click(b, ".vf-banner-act", 2);
+    await until(() => h.sends.length, "the message in the chat", 8000);
+    check(h.busy === 1 && Date.now() - t0 < 3500, `the message did not wait for the answer (${Date.now() - t0} ms)`);
+    check(/\(not transcribed\)/.test(h.sends[0].text) && !/unintelligible/.test(h.sends[0].text), "the phrases are (not transcribed)");
+    await until(() => !h.busy, "the late answer", 8000);
+    await sleep(500);
+    await load(b, h, "?pulse");
+    await sleep(3000);
+    check(h.sends.length === 1 && (await phase(b)) === null, "after a reload nothing is sent again");
+  } finally { b.close(); h.close(); }
+}
+
 // 5b3. the recognizer comes back: while recording - the warning goes away with the first recognized phrase, under
 // the island and in the tab title; refused again and back during the retry - every phrase has its text
 async function voiceBack() {
@@ -706,15 +812,20 @@ async function drawTools() {
       await b.page("Input.dispatchMouseEvent", { type: "mouseReleased", x, y, button: "right", buttons: 0, clickCount: 1 });
     };
     await b.ev(`window.__ctx = 0; window.__ctxPrevented = null; addEventListener("contextmenu", (e) => { window.__ctx++; setTimeout(() => { window.__ctxPrevented = e.defaultPrevented; }); }, true)`);
+    // written by a setTimeout of the listener: wait for it, then take it (null again for the next click)
+    const prevented = async () => {
+      await until(() => b.ev("window.__ctxPrevented !== null"), "the context menu event", 5000);
+      return b.ev("(() => { const v = window.__ctxPrevented; window.__ctxPrevented = null; return v; })()");
+    };
     await tool(b, "oval");
     await rclick(600, 500);
     check(await b.ev("document.querySelector('.vf-draw').classList.contains('vf-on')") === false, "a right click on the canvas lets go of the tool");
-    check(await b.ev("window.__ctxPrevented") === true, "the right click on the canvas opens no context menu");
+    check(await prevented() === true, "the right click on the canvas opens no context menu");
     await tool(b, "oval");
     const at = await b.ev("(() => { const r = document.querySelector('.vfd-btn[data-tool=oval]').getBoundingClientRect(); return [r.x + r.width / 2, r.y + r.height / 2]; })()");
     await rclick(...at);
     check(await b.ev("document.querySelector('.vfd-btn[data-tool=oval]').getAttribute('aria-pressed')") === "false", "a right click on the pressed tool lets go of it");
-    check(await b.ev("window.__ctxPrevented") === true, "the right click on the tool opens no context menu");
+    check(await prevented() === true, "the right click on the tool opens no context menu");
     check(await b.ev("/right/i.test(document.querySelector('.vfd-btn[data-tool=pencil]').dataset.tip)"), "the tool's tip says that a right click lets go");
   } finally { b.close(); h.close(); }
 }
@@ -1785,6 +1896,14 @@ async function galleryClose() {
     await b.ev("window.__pipVisible = true; 0");
     const geo = () => b.ev("window.__pipGeo()");
     const near = (a, c) => Math.abs(a - c) <= 1;
+    // the window can take its old size later than 200 ms after the gallery is gone (up to 330 ms seen): wait for it, the checks
+    // judge. Never sooner than 200 ms: a jump in that time has to be seen
+    const shrunk = async (before) => {
+      await sleep(200);
+      let g;
+      await until(async () => { g = await geo(); return near(g.w, before.w) && near(g.h, before.h); }, "", 10000).catch(() => {});
+      return g;
+    };
     const corners = [["bottom right", "br", 10000, 10000], ["top left", "tl", 0, 0], ["bottom left", "bl", 0, 10000], ["top right", "tr", 10000, 0]];
     // the stand-in window starts at the size measured on the page, and the real one is fitted to its content on the first change: open and
     // close the gallery once, so that every corner starts from the settled size
@@ -1812,8 +1931,7 @@ async function galleryClose() {
       check(!!cross && /Motion Gallery/.test(cross.label), `${name}: the cross says what it closes (${cross && cross.label})`);
       await b.ev("window.__pip.document.querySelector('.vfd-pop .vfd-pop-x').click()");
       await until(() => b.ev("!window.__pip.document.querySelector('.vfd-pop')"), `${name}: the cross closes the gallery`);
-      await sleep(200);
-      const after = await geo();
+      const after = await shrunk(before);
       check(near(after.w, before.w) && near(after.h, before.h), `${name}: the window shrinks back (${JSON.stringify(before)} -> ${JSON.stringify(after)})`);
       check(near(after.x, before.x) && near(after.y, before.y), `${name}: the window is where it was, no jump (${JSON.stringify(before)} -> ${JSON.stringify(after)})`);
       check(await b.ev(`window.__pip.document.activeElement === ${mg} && ${mg}.getAttribute('aria-expanded') === 'false'`), `${name}: the focus is back on the gallery icon`);
@@ -1826,8 +1944,7 @@ async function galleryClose() {
     await until(() => b.ev("!!window.__pip.document.querySelector('.vfd-pop')"), "the gallery opens again");
     await b.ev("window.__pip.document.dispatchEvent(new KeyboardEvent('keydown', { key: 'Escape', bubbles: true })); 0");
     await until(() => b.ev("!window.__pip.document.querySelector('.vfd-pop')"), "Esc closes the gallery");
-    await sleep(200);
-    const after = await geo();
+    const after = await shrunk(before);
     check(near(after.x, before.x) && near(after.y, before.y) && near(after.h, before.h), `Esc: the window is back in place (${JSON.stringify(before)} -> ${JSON.stringify(after)})`);
   } finally { b.close(); h.close(); }
 }
@@ -2218,7 +2335,7 @@ async function noPip() {
   } finally { b.close(); h.close(); }
 }
 
-const cases = { noPip, macNoPip, noLimit, pipUser, collapse, collapsePip, realPip, penInPip, nativeButton, trashBtn, normal, sharedCore, reloadAfterAccept, fieldRow, stopAnywhere, restartMidSend, reloadMidRecording, russian, slowVoice, voiceRetry, voiceSilence, voiceDead, voiceBack, voiceOffline, voiceReload, voiceAudioKept, drawTools, ink, inkPick, shots, stopWhileCropping, closePen, place, theme, cleanTheme, tagMg, noGallery, confine, fullscreen, away, narrowPip, diaPip, pipFixed, pipOnScreen, galleryClose, smooth };
+const cases = { noPip, macNoPip, noLimit, pipUser, collapse, collapsePip, realPip, penInPip, nativeButton, trashBtn, normal, sharedCore, reloadAfterAccept, fieldRow, stopAnywhere, restartMidSend, reloadMidRecording, russian, slowVoice, voiceRetry, voiceSilence, voiceDead, voiceBack, voiceOffline, voiceReload, voiceAudioKept, voiceNow, voiceNowSlow, drawTools, ink, inkPick, shots, stopWhileCropping, closePen, place, theme, cleanTheme, tagMg, noGallery, confine, fullscreen, away, narrowPip, diaPip, pipFixed, pipOnScreen, galleryClose, smooth };
 let failed = 0;
 for (const [name, fn] of Object.entries(cases)) {
   if (only && only !== name) continue;
